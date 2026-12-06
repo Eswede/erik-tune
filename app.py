@@ -387,6 +387,8 @@ _state = {
     "last_calc": 0,
     "last_weather_ok": 0,
     "weather_stale": False,
+    "esp32": {},          # v0.26: senast mottagna erik-tune/esp32/status (+lwt, ts)
+    "injector_stale": False,  # v0.26: ESP32 svarar inte / offline -> frys inlärning
     "last_learn": 0,      # regulatorn: senaste lärtillfället (bands-minnet)
     "last_reg": None,     # senaste reglersvar (dashboarden)
     "last_prune": 0,      # senaste gallringen av samples.db
@@ -730,6 +732,25 @@ def on_message(client, userdata, msg):
     if msg.topic.startswith("erik-tune/cmd/"):
         handle_cmd(client, msg)  # kommandon från HA (setpoint, mode)
         return
+    # v0.26: ESP32-injektorns status/LWT konsumeras direkt (inte som roll):
+    # granskningspunkt #5 - hjärnan ska veta vad injectorn gör.
+    if msg.topic == "erik-tune/esp32/status":
+        data = parse_esp32_status(msg.payload)
+        if data is not None:
+            with _lock:
+                data["ts"] = time.time()
+                prev = _state["esp32"]
+                if "lwt" in prev:
+                    data["lwt"] = prev["lwt"]
+                _state["esp32"] = data
+        return
+    if msg.topic == "erik-tune/esp32/lwt":
+        txt = msg.payload.decode("utf-8", "replace").strip()
+        with _lock:
+            esp = dict(_state["esp32"])
+            esp["lwt"] = txt
+            _state["esp32"] = esp
+        return
     record_seen(msg)          # minnestabellen: ALLA topics, aven rollkopplade
     with _lock:               # mqtt_manager kan tömma maparna parallellt
         roles = list(_topic_to_role.get(msg.topic) or [])
@@ -1001,6 +1022,72 @@ def fresh_weather(w, now, max_age_s):
     return {}
 
 
+def parse_esp32_status(payload):
+    """REN FUNKTION (v0.26): tolka erik-tune/esp32/status-JSON från
+    ESP32-injektorn. Returnerar dict med kända fält, eller None vid
+    ogiltig payload. Okända/extra fält ignoreras."""
+    try:
+        d = json.loads(payload.decode("utf-8")
+                       if isinstance(payload, (bytes, bytearray)) else payload)
+    except Exception:
+        return None
+    if not isinstance(d, dict):
+        return None
+    out = {}
+    if isinstance(d.get("relay"), bool):
+        out["relay"] = d["relay"]
+    for k in ("temp_applied_c", "r_target_ohm", "r_code_ohm", "r_ab", "r_w",
+              "rssi", "uptime_s"):
+        v = d.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            out[k] = v
+    for k in ("code", "seq_seen"):
+        v = d.get(k)
+        if isinstance(v, int) and not isinstance(v, bool):
+            out[k] = v
+    if isinstance(d.get("reason"), str):
+        out["reason"] = d["reason"]
+    if isinstance(d.get("ntp"), bool):
+        out["ntp"] = d["ntp"]
+    return out
+
+
+ESP32_STATUS_MAX_AGE_S = 150.0   # ESP32 publicerar status var 30:e sekund
+
+
+def injector_stale(esp32, now, max_age_s=ESP32_STATUS_MAX_AGE_S):
+    """REN FUNKTION (v0.26): True om ESP32-injektorn inte går att lita på
+    just nu -> regulatorn ska frysa bias-inlärningen (granskningspunkt #5).
+    Ingen status mottagen alls (ts saknas) = ingen injector i drift = False.
+    Annars: status äldre än max_age_s, eller LWT är "offline"."""
+    if not esp32:
+        return False
+    ts = float(esp32.get("ts") or 0)
+    if ts <= 0:
+        return False
+    if now - ts > float(max_age_s):
+        return True
+    return esp32.get("lwt") == "offline"
+
+
+def esp32_chip(esp32, now, max_age_s=ESP32_STATUS_MAX_AGE_S):
+    """REN FUNKTION (v0.26): (label, css-klass) för dashboard-chippen.
+    Ingen status alls -> neutral '-'. Annars PÅ/AV + senaste värde,
+    eller offline/stale."""
+    if not esp32 or not esp32.get("ts"):
+        return "ESP32: -", ""
+    if injector_stale(esp32, now, max_age_s):
+        return ("ESP32: offline/stale"
+                + (f" ({esp32.get('lwt')})" if esp32.get("lwt") else ""), "warn")
+    if esp32.get("relay"):
+        t = esp32.get("temp_applied_c")
+        c = esp32.get("code")
+        return (f"ESP32: PÅ {t:.1f} °C"
+                + (f" kod {c}" if c is not None else ""), "ok")
+    r = esp32.get("reason") or "AV"
+    return f"ESP32: AV ({r})", "warn"
+
+
 def clip_inject(v, p):
     """Klipp till skärningen av [min_inject_c, max_inject_c] och hårdvarans
     [hw_min_c, hw_max_c] (v0.25), med två decimaler. Saknas hw-gränser
@@ -1212,7 +1299,8 @@ def evaluate_next_target(a, spec, kold, room_c, now, tz_name):
 
 
 def auto_regulate(a, indoor, ar_hist, kold, pw, flow_lh, now, last_learn,
-                  tapflow=None, t1_hist=None, mode=None, setpoint_age_s=None):
+                  tapflow=None, t1_hist=None, mode=None, setpoint_age_s=None,
+                  injector_stale=False):
     """
     REN FUNKTION (testbar utan MQTT/DB): självlärande rumsreglering (är/bör)
     med P-led på felet + lärt bias per köldfaktorband + snabb effekt-innerslinga.
@@ -1231,6 +1319,10 @@ def auto_regulate(a, indoor, ar_hist, kold, pw, flow_lh, now, last_learn,
       setpoint_age_s: sekunder sedan senaste börvärdesbyte (None = okänt):
                   inom settle_s fryser även detta bias-lärandet (transienten
                   efter målbyte är ingen bias-brist)
+      injector_stale: True om ESP32-injektorn är offline/stale (v0.26,
+                  granskningspunkt #5): frys bias-lärandet - om reläet släppt
+                  ligger riktig utetemp på RVA:n och rumsfelet säger inget
+                  om injectorns påverkan
       now:        epoch-sekunder; last_learn: epoch för senaste lärtillfälle
     Return: (reg, dirty). reg=None => reglering av / inga färska data.
     dirty=True <=> bands/p_bal uppdaterats (då sparar control_loop config).
@@ -1309,9 +1401,11 @@ def auto_regulate(a, indoor, ar_hist, kold, pw, flow_lh, now, last_learn,
                      and str(a.get("learn_in_shadow", "off")) != "on")
     settle_hold = (setpoint_age_s is not None
                    and setpoint_age_s < float(a.get("settle_s", 7200)))
-    bias_hold = shadow_freeze or settle_hold
+    # v0.26 granskningspunkt #5: injector stale/offline -> frys också
+    bias_hold = shadow_freeze or settle_hold or injector_stale
     frozen = ("shadow" if shadow_freeze
-              else "settle" if settle_hold else None)
+              else "settle" if settle_hold
+              else "injector" if injector_stale else None)
     due = now - last_learn >= int(a["learn_interval_s"])
     would_learn = due and not event_hold and not hold
 
@@ -1451,6 +1545,8 @@ def control_loop():
                 last_prune = _state["last_prune"]
                 now = time.time()
                 max_age = weather_max_age_s()
+                # v0.26: injector-stale (ingen färsk esp32/status / LWT offline)
+                _state["injector_stale"] = injector_stale(_state["esp32"], now)
                 stale = bool(w) and (now - float(w.get("ts") or 0)) > max_age
                 if stale:
                     w = {}   # v0.25: gammal väderdata -> alla vädertermer 0
@@ -1518,7 +1614,9 @@ def control_loop():
                                            flow_lh, time.time(), last_learn,
                                            tapflow=tapflow, t1_hist=t1_hist,
                                            mode=CONFIG["injector"].get("mode"),
-                                           setpoint_age_s=setpoint_age_s)
+                                           setpoint_age_s=setpoint_age_s,
+                                           injector_stale=bool(
+                                               _state["injector_stale"]))
             if reg is not None:
                 with _lock:
                     _state["last_learn"] = reg["learn_ts"]
@@ -1828,6 +1926,7 @@ DASH_T = """
  <span class="chip {{ 'ok' if auto_on else 'warn' }}">{{ auto_lbl }}</span>
  <span class="chip">Väder: {{ last_weather }}</span>
  {% if weather_stale %}<span class="chip warn">Väderdata för gammal – köldfaktor/sol/prognos = 0</span>{% endif %}
+ <span class="chip {{ esp32_cls }}" id="chip-esp32">{{ esp32_lbl }}</span>
 </div>
 
 <h2>Vår styrning</h2>
@@ -2137,6 +2236,8 @@ def dashboard():
         last_weather=(f"senast {fmt_age(_state['last_weather_ok'])}"
                       if _state["last_weather_ok"] else "väntar på svar"),
         weather_stale=bool(_state.get("weather_stale")),
+        esp32_lbl=esp32_chip(_state.get("esp32") or {}, time.time())[0],
+        esp32_cls=esp32_chip(_state.get("esp32") or {}, time.time())[1],
         inject=_state["inject_c"], influence=_state["influence_c"],
         off=CONFIG["injector"]["offset_c"],
         ute=current_ute(), rows=rows,
@@ -2195,6 +2296,11 @@ def api_state():
         "weather_stale": bool(_state.get("weather_stale")),
         "weather_age_s": (int(time.time() - (_state["weather"] or {}).get("ts", 0))
                           if _state["weather"] else None),
+        # v0.26: ESP32-injektorns status (granskningspunkt #5)
+        "esp32": dict(_state.get("esp32") or {}),
+        "esp32_age_s": (int(time.time() - _state["esp32"].get("ts", 0))
+                        if _state.get("esp32") else None),
+        "injector_stale": bool(_state.get("injector_stale")),
     })
 
 

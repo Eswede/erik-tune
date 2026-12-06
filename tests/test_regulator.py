@@ -1389,6 +1389,95 @@ def test_config_falls_back_to_bak_v024():
 
 
 # ---------------------------------------------------------------------------
+# v0.26: ESP32-injektorns status konsumeras av hjärnan (granskningspunkt #5)
+# ---------------------------------------------------------------------------
+
+def test_parse_esp32_status_v026():
+    payload = json.dumps({"relay": True, "temp_applied_c": -2.89,
+                          "r_target_ohm": 629.04, "code": 126,
+                          "r_code_ohm": 629.32, "seq_seen": 1164,
+                          "reason": "inject", "ntp": True, "r_ab": 10000,
+                          "r_w": 75, "uptime_s": 248, "rssi": -36,
+                          "extra_okänt": "ignoreras"}).encode()
+    d = app.parse_esp32_status(payload)
+    assert d["relay"] is True and d["temp_applied_c"] == -2.89
+    assert d["code"] == 126 and d["reason"] == "inject" and d["ntp"] is True
+    assert "extra_okänt" not in d
+    # ogiltigt / fel typ -> None
+    assert app.parse_esp32_status(b"inte json") is None
+    assert app.parse_esp32_status(b"[1,2]") is None
+    assert app.parse_esp32_status(b'"str"') is None
+    # bool ska inte tolkas som tal
+    d2 = app.parse_esp32_status(b'{"relay": true, "code": true}')
+    assert d2["relay"] is True and "code" not in d2
+
+
+def test_injector_stale_v026():
+    now = time.time()
+    assert app.injector_stale({}, now) is False            # ingen injector alls
+    assert app.injector_stale({"ts": 0}, now) is False     # bara lwt, ingen status
+    assert app.injector_stale({"ts": now - 30, "lwt": "online"}, now) is False
+    assert app.injector_stale({"ts": now - 200}, now) is True       # för gammal
+    assert app.injector_stale({"ts": now - 30, "lwt": "offline"}, now) is True
+    assert app.injector_stale({"ts": now - 30}, now, max_age_s=10) is True
+
+
+def test_esp32_chip_v026():
+    now = time.time()
+    assert app.esp32_chip({}, now) == ("ESP32: -", "")
+    lbl, cls = app.esp32_chip({"ts": now - 5, "relay": True,
+                               "temp_applied_c": -2.89, "code": 126}, now)
+    assert cls == "ok" and "-2.9" in lbl and "kod 126" in lbl
+    lbl, cls = app.esp32_chip({"ts": now - 5, "relay": False,
+                               "reason": "vakthund: inget färskt värde"}, now)
+    assert cls == "warn" and "AV" in lbl and "vakthund" in lbl
+    lbl, cls = app.esp32_chip({"ts": now - 500, "lwt": "offline"}, now)
+    assert cls == "warn" and "offline" in lbl
+
+
+def test_bias_frozen_when_injector_stale_v026():
+    # granskningspunkt #5: när injectorn är stale/offline får bias-inlärning
+    # frysas (reläet släppt => riktig utetemp på RVA => rumsfelet säger
+    # inget om injectorns påverkan)
+    now = time.time()
+    hist = [(now - 1700, 22.0), (now - 60, 22.0)]
+    a = _auto(setpoint_c=23.0)
+    reg, dirty = app.auto_regulate(a, (now, 22.0), hist, -5.0, None, None,
+                                   now, 0, mode="active", injector_stale=True)
+    assert reg["learned"] is False and reg["frozen"] == "injector"
+    assert reg["would_learn"] is True          # utan frysen HADE den lärt
+    assert dirty is False and a["bands"] == {}
+    # samma läge utan stale: lär som vanligt
+    a2 = _auto(setpoint_c=23.0)
+    reg2, _ = app.auto_regulate(a2, (now, 22.0), hist, -5.0, None, None,
+                                now, 0, mode="active", injector_stale=False)
+    assert reg2["learned"] is True and a2["bands"]["-5"] == 0.05
+
+
+def test_on_message_esp32_status_and_lwt_v026():
+    import types as _t
+    esp = _t.SimpleNamespace(topic="erik-tune/esp32/status",
+                             payload=b'{"relay": true, "temp_applied_c": 3.15, "code": 108}')
+    app.on_message(None, None, esp)
+    st = app._state["esp32"]
+    assert st["relay"] is True and st["code"] == 108 and st["ts"] > 0
+    # LWT sparas separat och överlever nästa status
+    lwt = _t.SimpleNamespace(topic="erik-tune/esp32/lwt", payload=b"offline")
+    app.on_message(None, None, lwt)
+    assert app._state["esp32"]["lwt"] == "offline"
+    esp2 = _t.SimpleNamespace(topic="erik-tune/esp32/status",
+                              payload=b'{"relay": false, "reason": "hj\u00e4rnan offline (LWT)"}')
+    app.on_message(None, None, esp2)
+    st2 = app._state["esp32"]
+    assert st2["relay"] is False and st2["lwt"] == "offline"   # lwt kvar
+    # ogiltig payload kastas inte in i state
+    bad = _t.SimpleNamespace(topic="erik-tune/esp32/status", payload=b"tras")
+    before = dict(app._state["esp32"])
+    app.on_message(None, None, bad)
+    assert app._state["esp32"] == before
+
+
+# ---------------------------------------------------------------------------
 # Runner (pytest plockar upp samma funktioner automatiskt)
 # ---------------------------------------------------------------------------
 

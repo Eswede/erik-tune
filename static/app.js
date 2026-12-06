@@ -30,6 +30,27 @@
         set('v-influence', d.influence + ' \u00b0C');
         var dot = document.getElementById('d-mqtt');
         if (dot) dot.className = 'dot ' + (d.mqtt_ok ? 'ok' : 'warn');
+        // v0.26: ESP32-injektorns chip (granskningspunkt #5)
+        var chip = document.getElementById('chip-esp32');
+        if (chip && d.esp32) {
+          var e = d.esp32, lbl = 'ESP32: -', cls = '';
+          var age = (d.esp32_age_s !== null && d.esp32_age_s !== undefined)
+                    ? d.esp32_age_s : null;
+          if (age === null) { lbl = 'ESP32: -'; }
+          else if (d.injector_stale) {
+            lbl = 'ESP32: offline/stale' + (e.lwt ? ' (' + e.lwt + ')' : '');
+            cls = 'warn';
+          } else if (e.relay) {
+            lbl = 'ESP32: P\u00c5 ' + Number(e.temp_applied_c).toFixed(1) +
+                  ' \u00b0C' + (e.code !== undefined ? ' kod ' + e.code : '');
+            cls = 'ok';
+          } else {
+            lbl = 'ESP32: AV (' + (e.reason || 'AV') + ')';
+            cls = 'warn';
+          }
+          chip.textContent = lbl;
+          chip.className = 'chip ' + cls;
+        }
       })
       .catch(function () { /* nätverk borta: behåll gamla värden */ });
   }

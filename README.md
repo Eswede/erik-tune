@@ -120,7 +120,7 @@ port-forward it and never expose the proxy publicly.
 | `erik-tune/weather/now` | JSON | Full weather: temp, wind, radiation, wind chill series |
 | `erik-tune/solar/wm2` | int | Shortwave radiation |
 | `erik-tune/inject/json` | JSON, retain, QoS 1 | ESP32-injektor-kontrakt (v0.24): `{"temp_c","influence_c","mode","ts","seq","valid_s"}`; `temp_c=null` = släpp reläet; `ts+valid_s < nu` = vakthund. Konsumeras av [`firmware/`](firmware/) |
-| `erik-tune/esp32/status` | JSON, retain | Status från ESP32-firmware v2: `{relay, temp_applied_c, r_target_ohm, code, r_code_ohm, seq_seen, reason, ntp, r_ab, r_w, uptime_s, rssi}` |
+| `erik-tune/esp32/status` | JSON, retain | Status från ESP32-firmware v2: `{relay, temp_applied_c, r_target_ohm, code, r_code_ohm, seq_seen, reason, ntp, r_ab, r_w, uptime_s, rssi}`. **Hjärnan konsumerar denna (v0.26)**: chip på dashboarden, `esp32` + `injector_stale` i `/api/state`, och bias-inlärningen fryses när injectorn är stale/offline |
 | `erik-tune/esp32/lwt` | `online`/`offline`, retain, LWT | ESP32:ns egen anslutningsstatus |
 | `erik-tune/esp32/cmd` | JSON, QoS 1 | Kommandon till ESP32: `{"r_ab": 9850, "r_w": 80}` kalibrerar digipoten (sparas i NVS); `{"test_code": 73}` ställer testkod (bara när reläet är AV) |
 | `erik-tune/forecast/temp_c` | float | Forecast temperature at horizon |
