@@ -1425,7 +1425,7 @@ CSS = """
  --card-soft:rgba(255,255,255,.07);
  --line:rgba(255,255,255,.15);
  --mut:rgba(232,236,246,.64);
- --gold:#f6c453;
+ --accent:#7ab8f5;
  --ink:#f3f5fa;
 }
 *{box-sizing:border-box}
@@ -1484,7 +1484,7 @@ letter-spacing:-.02em;color:var(--ink)}
 .ok{background:rgba(40,112,64,.42);border-color:rgba(122,222,154,.24)}
 code{background:rgba(255,255,255,.09);color:#e9edf6;padding:2px 6px;border-radius:6px;
 font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;font-size:.92em}
-a{color:var(--gold);text-decoration:none}
+a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
 /* v1.2.7: hero anvander VAR egen vinterbild - narmare beskuren, latt
    oskarp och nedtonad - i stallet for en separat vektorillustration.
@@ -1520,7 +1520,7 @@ border-radius:999px;padding:7px 14px;font-size:.83em;color:#e9edf6;
 .setbtns{display:flex;gap:8px;width:100%}
 .setbtns form{flex:1}
 .setbtns button{width:100%;margin-top:0;font-size:1.25em;padding:15px 0;border-radius:14px}
-.setbtns button.cur{background:var(--gold);color:#17181c}
+.setbtns button.cur{background:var(--accent);color:#17181c}
 form{display:inline}
 label{display:block;margin:14px 0 6px;font-size:.86em;color:var(--mut);
 letter-spacing:.02em;font-weight:500}
@@ -1528,9 +1528,9 @@ input,select{background:rgba(255,255,255,.07);color:var(--ink);
 border:1px solid rgba(255,255,255,.16);border-radius:12px;padding:12px 14px;
 width:100%;max-width:100%;font-size:16px;font-family:inherit;
 transition:border-color .16s ease,box-shadow .16s ease,background .16s ease}
-input:focus,select:focus{outline:none;border-color:var(--gold);
-background:rgba(255,255,255,.11);box-shadow:0 0 0 3px rgba(246,196,83,.22)}
-/* v1.2.5: knapparna ar glas som resten. Guld ar en ACCENT, inte en
+input:focus,select:focus{outline:none;border-color:var(--accent);
+background:rgba(255,255,255,.11);box-shadow:0 0 0 3px rgba(122,184,245,.25)}
+/* v1.2.5: knapparna ar glas som resten. Accentfarg ar en ACCENT, inte en
    bakgrundsfarg - den anvands bara dar den betyder nagot: valt lage
    (.cur) och .primary. Innan var varje knapp gul, aven de ovalda. */
 button{background:rgba(255,255,255,.10);color:var(--ink);
@@ -1541,7 +1541,7 @@ transition:background .16s ease,border-color .16s ease,transform .06s ease}
 button:hover{background:rgba(255,255,255,.17)}
 button:active{transform:translateY(1px)}
 button.ghost{background:transparent;border:1px solid var(--line)}
-button.primary,.setbtns button.cur{background:var(--gold);color:#17181c;
+button.primary,.setbtns button.cur{background:var(--accent);color:#17181c;
 border-color:transparent;font-weight:650}
 table{border-collapse:collapse;width:100%;display:block;overflow-x:auto}
 td,th{padding:9px 10px;border-bottom:1px solid rgba(255,255,255,.08);
@@ -1592,8 +1592,14 @@ display:flex;justify-content:space-around;
 padding:6px 0 calc(7px + env(safe-area-inset-bottom))}
 nav.bottom a{display:flex;flex-direction:column;align-items:center;gap:3px;
 color:var(--mut);font-size:.68em;letter-spacing:.03em;padding:6px 12px;border-radius:12px}
-nav.bottom a.act{color:var(--gold)}
+nav.bottom a.act{color:var(--accent)}
 nav.bottom svg{width:23px;height:23px}
+/* klickbar graf: hela kortet ar en lank (t.ex. till framsidan med mer
+   historik) men texten ska inte fargas som en vanlig lank */
+a.graph{display:block;color:inherit;text-decoration:none}
+a.graph:hover{text-decoration:none}
+a.graph .card{cursor:pointer;transition:border-color .16s ease}
+a.graph:hover .card{border-color:rgba(122,184,245,.5)}
 @media(max-width:600px){
  /* passage i sidled ar alltid ett fel pa en telefon */
  td,th{white-space:normal;overflow-wrap:anywhere}
@@ -1871,30 +1877,60 @@ def topic_diag(spec):
     return out
 
 
-def spark_svg():
+def spark_svg(seconds=86400, link=None):
+    """Historikgrafer: Påverkan (Influence) + utetemperatur. På styrning-
+    sidan (24 h) är hela kortet en länk till framsidan där grafen visar
+    samma serier över 7 dygn."""
+    span = "24 h" if seconds <= 86400 else f"{seconds // 86400} dygn"
+
     def path_for(key, color):
-        pts = read_series(key, 86400)
+        pts = read_series(key, seconds)
         if len(pts) < 2:
             return None, None
         vals = [p[1] for p in pts]
         lo, hi = min(vals), max(vals)
         pad = (hi - lo) or 1.0
+        t0 = pts[0][0]
         coords = " ".join(
-            f"{(p[0] - pts[0][0]) / 86400 * 600:.0f},"
+            f"{(p[0] - t0) / seconds * 600:.0f},"
             f"{40 - (p[1] - lo) / pad * 36:.0f}" for p in pts)
-        svg = (f'<svg width="600" height="44" style="margin-top:6px">'
+        # tidsaxel: klockslag vid 24 h, datum vid längre historik
+        if seconds <= 86400:
+            steps = list(range(0, seconds, 6 * 3600))
+        else:
+            steps = list(range(0, seconds, 86400))
+        if steps[-1] != seconds:
+            steps.append(seconds)
+        labels = ""
+        for i, off in enumerate(steps):
+            ts = t0 + off
+            txt = (time.strftime("%H:%M", time.localtime(ts)) if seconds <= 86400
+                   else time.strftime("%d/%m", time.localtime(ts)))
+            anchor = ("start" if i == 0 else
+                      "end" if i == len(steps) - 1 else "middle")
+            labels += (f'<text x="{off / seconds * 600:.0f}" y="55" '
+                       f'font-size="11" fill="rgba(232,236,246,.55)" '
+                       f'text-anchor="{anchor}">{txt}</text>')
+        svg = (f'<svg viewBox="0 0 600 58" '
+               f'style="width:100%;height:auto;display:block;margin-top:6px">'
                f'<polyline fill="none" stroke="{color}" stroke-width="2" '
-               f'points="{coords}"/></svg>')
-        return f"{lo:.1f}..{hi:.1f} °C (24 h)", svg
-    rng_i, svg_i = path_for("inject_c", "#7ab8f5")
-    rng_f, svg_f = path_for("influence_c", "#f5c518")
+               f'points="{coords}"/>{labels}</svg>')
+        return f"{lo:.1f}..{hi:.1f} °C ({span})", svg
+
+    def card(label, rng, svg):
+        inner = (f'<div class="card"><span>{label}&nbsp;'
+                 f'<span class="muted">{rng}</span></span>{svg}</div>')
+        if link:
+            return f'<a class="graph" href="{link}">{inner}</a>'
+        return inner
+
+    rng_p, svg_p = path_for("influence_c", "#7ab8f5")
+    rng_u, svg_u = path_for("ute_temp_c", "#6fd3e7")
     html = ""
-    if svg_i:
-        html += (f'<div class="card"><span>Inject 24 h&nbsp;'
-                 f'<span class="muted">{rng_i}</span></span>{svg_i}</div>')
-    if svg_f:
-        html += (f'<div class="card"><span>Influence 24 h&nbsp;'
-                 f'<span class="muted">{rng_f}</span></span>{svg_f}</div>')
+    if svg_p:
+        html += card("Påverkan", rng_p, svg_p)
+    if svg_u:
+        html += card("Ute", rng_u, svg_u)
     return html
 
 
@@ -1995,7 +2031,7 @@ def dashboard():
         w_fk=((w or {}).get("forecast_koldfaktor_c", "-")),
         w_kold_drop=((w or {}).get("koldfaktor_drop_c", "-")),
         pre_h=CONFIG["injector"]["pre_hours"],
-        spark=Markup(spark_svg()), w_forecast_svg=Markup(forecast_svg),
+        spark=Markup(spark_svg(7 * 86400)), w_forecast_svg=Markup(forecast_svg),
         ar=ar, bor=a["setpoint_c"],
         auto_on=auto_on, learn_table=Markup(bands_table),
         reg_status=Markup(reg_status))
@@ -2336,7 +2372,7 @@ def tune_get():
                   auto_on=(a.get("enabled") == "on"),
                   learn_table=Markup(bands_and_status()),
                   inject=_state["inject_c"], influence=_state["influence_c"],
-                  spark=Markup(spark_svg()),
+                  spark=Markup(spark_svg(86400, link="/")),
                   sel="selected" if i["mode"] == "shadow" else "",
                   sel2="selected" if i["mode"] == "active" else "",
                   p1="selected" if CONFIG["publish"]["inject"] == "on" else "",
